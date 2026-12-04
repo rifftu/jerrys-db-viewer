@@ -1,4 +1,9 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+    path::PathBuf,
+    sync::Arc,
+};
 
 use postgres_native_tls::MakeTlsConnector;
 use serde::{Deserialize, Serialize};
@@ -35,6 +40,18 @@ struct ConnectionConfig {
     sslmode: SslMode,
     /// PEM file of extra trusted root certificates (e.g. the RDS CA bundle); `~/` is expanded.
     sslrootcert: Option<String>,
+    /// Address to connect to instead of resolving `host`, like libpq. `host` is still the name the
+    /// certificate is checked against (e.g. a tunnel on 127.0.0.1 to a TLS server).
+    hostaddr: Option<IpAddr>,
+    /// Defaults to "jerrys-db-viewer".
+    application_name: Option<String>,
+    /// Long-running shell command that opens a tunnel (SSH, SSM, kubectl port-forward…) listening
+    /// on `hostaddr`:`port`. Started on first connect, shared by the connection's databases, and
+    /// stopped (SIGTERM to its process group) by Reconnect or when the app quits.
+    tunnel_command: Option<String>,
+    /// Shown before connecting; nothing (no tunnel, no password_command, no connection) starts
+    /// until the user presses Connect. Asked again after Reconnect or when the tunnel closes.
+    confirm: Option<String>,
 }
 
 impl ConnectionConfig {
@@ -75,6 +92,11 @@ struct AppState {
     /// Keyed by (connection name, database). Refreshed whenever the sidebar lists that
     /// database's tables; kept across reconnects, dropped when the app exits.
     fks: std::sync::Mutex<HashMap<(String, String), Arc<FkMap>>>,
+    /// Connections with `confirm` that the user pressed Connect on.
+    confirmed: std::sync::Mutex<HashSet<String>>,
+    /// Running `tunnel_command`s by connection name. Held while one starts, so concurrent connects
+    /// share it.
+    tunnels: Mutex<HashMap<String, Tunnel>>,
     /// `password_command` output, keyed by the command. In memory only. Held while the command
     /// runs, so concurrent connects share one run (and at most one browser login).
     passwords: Mutex<HashMap<String, String>>,
@@ -96,6 +118,8 @@ struct Connection {
     host: String,
     port: u16,
     user: String,
+    /// Set for connections that need the user to press Connect first.
+    confirm: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -146,12 +170,16 @@ async fn client(state: &AppState, name: &str, database: &str) -> Result<Arc<Clie
         .into_iter()
         .find(|c| c.name == name)
         .ok_or_else(|| format!("Unknown connection: {name}"))?;
+    if cfg.confirm.is_some() && !state.confirmed.lock().unwrap().contains(name) {
+        return Err(NEEDS_CONFIRM.into());
+    }
+    ensure_tunnel(state, &cfg).await?;
     let mut pg = tokio_postgres::Config::new();
     pg.host(&cfg.host)
         .port(cfg.port)
         .user(&cfg.user)
         .dbname(database)
-        .application_name("jerrys-db-viewer")
+        .application_name(cfg.application_name.as_deref().unwrap_or("jerrys-db-viewer"))
         // An unreachable host fails within seconds rather than leaving the tab waiting.
         .connect_timeout(std::time::Duration::from_secs(10))
         .ssl_mode(match cfg.sslmode {
@@ -159,6 +187,9 @@ async fn client(state: &AppState, name: &str, database: &str) -> Result<Arc<Clie
             SslMode::Prefer => tokio_postgres::config::SslMode::Prefer,
             _ => tokio_postgres::config::SslMode::Require,
         });
+    if let Some(ip) = cfg.hostaddr {
+        pg.hostaddr(ip);
+    }
     let (client, connection) = connect(state, &cfg, pg, tls_connector(&cfg)?).await?;
     let mut clients = state.clients.lock().await;
     // A concurrent call may have connected first; keep that one (dropping ours closes it).
@@ -230,21 +261,131 @@ async fn command_password(state: &AppState, cmd: &str, rejected: Option<&str>) -
     Ok(pw)
 }
 
-/// Runs `cmd` with `sh -c` and returns stdout minus the trailing newline. Apps opened from Finder
-/// get a minimal PATH, so the usual Homebrew, mise-shim and ~/.local/bin locations are appended.
-/// It runs in its own process group, so a timeout kills everything it started (e.g. a login
-/// still waiting on the browser).
-async fn run_password_command(cmd: &str, timeout: std::time::Duration) -> Result<String, String> {
+/// `sh -c cmd` in its own process group (so everything it starts can be stopped together), stdin
+/// closed, output piped. Apps opened from Finder get a minimal PATH, so the usual Homebrew,
+/// mise-shim and ~/.local/bin locations are appended.
+fn shell(cmd: &str) -> tokio::process::Command {
     let path = std::env::var("PATH").unwrap_or_default();
     let home = std::env::var("HOME").unwrap_or_default();
-    let child = tokio::process::Command::new("/bin/sh")
-        .arg("-c")
+    let mut c = tokio::process::Command::new("/bin/sh");
+    c.arg("-c")
         .arg(cmd)
         .env("PATH", format!("{path}:/opt/homebrew/bin:/usr/local/bin:{home}/.local/share/mise/shims:{home}/.local/bin"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .process_group(0)
+        .process_group(0);
+    c
+}
+
+/// SIGTERM to a process group, so shells can run their cleanup traps.
+fn terminate_group(pgid: u32) {
+    let _ = std::process::Command::new("/bin/kill").arg("-TERM").arg(format!("-{pgid}")).status();
+}
+
+/// Error text for a connection with `confirm` that the user hasn't pressed Connect on. The UI
+/// matches on it to show the Connect button again.
+const NEEDS_CONFIRM: &str = "Not connected: this connection starts only when you press Connect.";
+
+const TUNNEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+struct Tunnel {
+    child: tokio::process::Child,
+    /// Tail of its stdout+stderr, for errors.
+    output: Arc<std::sync::Mutex<String>>,
+}
+
+impl Tunnel {
+    fn output(&self) -> String {
+        self.output.lock().unwrap().trim().to_string()
+    }
+}
+
+/// Starts the connection's `tunnel_command` unless it's running, and waits until
+/// `hostaddr`:`port` accepts TCP connections.
+async fn ensure_tunnel(state: &AppState, cfg: &ConnectionConfig) -> Result<(), String> {
+    let Some(cmd) = &cfg.tunnel_command else {
+        return Ok(());
+    };
+    let ip = cfg.hostaddr.ok_or_else(|| format!("Connection {}: tunnel_command needs hostaddr (where the tunnel listens).", cfg.name))?;
+    let addr = std::net::SocketAddr::new(ip, cfg.port);
+    let mut tunnels = state.tunnels.lock().await;
+    if let Some(t) = tunnels.get_mut(&cfg.name) {
+        if matches!(t.child.try_wait(), Ok(None)) {
+            return Ok(());
+        }
+        let out = t.output();
+        tunnels.remove(&cfg.name);
+        if cfg.confirm.is_some() {
+            state.confirmed.lock().unwrap().remove(&cfg.name);
+            return Err(format!("{NEEDS_CONFIRM}\nThe tunnel closed:\n{out}"));
+        }
+    }
+    if port_open(addr).await {
+        return Err(format!("Something is already listening on {addr}; stop it or change the connection's port."));
+    }
+    let mut child = shell(cmd).spawn().map_err(|e| format!("tunnel_command could not start: {e}"))?;
+    let output = Arc::new(std::sync::Mutex::new(String::new()));
+    for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Send + Unpin>), child.stderr.take().map(|p| Box::new(p) as _)].into_iter().flatten() {
+        let output = output.clone();
+        tauri::async_runtime::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(pipe).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut o = output.lock().unwrap();
+                o.push_str(&line);
+                o.push('\n');
+                if o.len() > 4000 {
+                    let cut = o.len() - 3000;
+                    let cut = (cut..o.len()).find(|&i| o.is_char_boundary(i)).unwrap_or(0);
+                    o.drain(..cut);
+                }
+            }
+        });
+    }
+    let mut tunnel = Tunnel { child, output };
+    let deadline = tokio::time::Instant::now() + TUNNEL_TIMEOUT;
+    loop {
+        if let Ok(Some(status)) = tunnel.child.try_wait() {
+            // Let the output readers catch up.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            return Err(format!("tunnel_command exited ({status}) before {addr} opened:\n{}", tunnel.output()));
+        }
+        if port_open(addr).await {
+            break;
+        }
+        if tokio::time::Instant::now() > deadline {
+            stop_tunnel(&tunnel);
+            return Err(format!("tunnel_command didn't open {addr} within {}s:\n{}", TUNNEL_TIMEOUT.as_secs(), tunnel.output()));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    tunnels.insert(cfg.name.clone(), tunnel);
+    Ok(())
+}
+
+async fn port_open(addr: std::net::SocketAddr) -> bool {
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), tokio::net::TcpStream::connect(addr)).await,
+        Ok(Ok(_))
+    )
+}
+
+fn stop_tunnel(t: &Tunnel) {
+    if let Some(pid) = t.child.id() {
+        terminate_group(pid);
+    }
+}
+
+#[tauri::command]
+fn confirm_connection(state: tauri::State<'_, AppState>, connection: String) {
+    state.confirmed.lock().unwrap().insert(connection);
+}
+
+/// Runs `cmd` with `sh -c` (see `shell`) and returns stdout minus the trailing newline. A timeout
+/// kills everything it started (e.g. a login still waiting on the browser).
+async fn run_password_command(cmd: &str, timeout: std::time::Duration) -> Result<String, String> {
+    let child = shell(cmd)
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("password_command could not start: {e}"))?;
@@ -253,7 +394,7 @@ async fn run_password_command(cmd: &str, timeout: std::time::Duration) -> Result
         Ok(out) => out.map_err(|e| format!("password_command failed: {e}"))?,
         Err(_) => {
             if let Some(pid) = pid {
-                let _ = std::process::Command::new("/bin/kill").arg("-TERM").arg(format!("-{pid}")).status();
+                terminate_group(pid);
             }
             return Err(format!("password_command timed out after {}s.", timeout.as_secs()));
         }
@@ -305,10 +446,15 @@ fn pem_certificates(pem: &str) -> Vec<&str> {
 /// Drops every open connection; the next query on each reconnects. Aborting the connection
 /// task closes the socket, so queries stuck on a dead connection (e.g. after a network change,
 /// where the client doesn't notice it's closed) fail right away instead of hanging.
+/// Also stops every tunnel and forgets Connect confirmations.
 async fn reset(state: &AppState) {
     for (_, (_, task)) in state.clients.lock().await.drain() {
         task.abort();
     }
+    for (_, t) in state.tunnels.lock().await.drain() {
+        stop_tunnel(&t);
+    }
+    state.confirmed.lock().unwrap().clear();
 }
 
 #[tauri::command]
@@ -371,6 +517,7 @@ fn list_connections() -> Result<Vec<Connection>, String> {
             host: c.host.clone(),
             port: c.port,
             user: c.user.clone(),
+            confirm: c.confirm.clone(),
         })
         .collect())
 }
@@ -928,7 +1075,8 @@ mod tests {
                 dbname: "postgres".into(),
                 host: "localhost".into(),
                 port: port.parse().unwrap(),
-                user: "postgres".into()
+                user: "postgres".into(),
+                confirm: None,
             }]
         );
         let state = AppState::default();
@@ -1115,6 +1263,74 @@ mod tests {
         assert_eq!(runs(), 3);
         let err = client(&state, "both", "postgres").await.err().unwrap();
         assert!(err.contains("not both"), "{err}");
+
+        // tunnel_command + hostaddr + confirm: a TCP forwarder stands in for an SSH/SSM tunnel.
+        let fwd = std::env::temp_dir().join("db-viewer-test-forwarder.py");
+        std::fs::write(
+            &fwd,
+            "import socket, sys, threading\n\
+             lp, tp = int(sys.argv[1]), int(sys.argv[2])\n\
+             s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+             s.bind(('127.0.0.1', lp)); s.listen(); print('listening', flush=True)\n\
+             def pipe(a, b):\n\
+             \x20   try:\n\
+             \x20       while True:\n\
+             \x20           d = a.recv(65536)\n\
+             \x20           if not d: break\n\
+             \x20           b.sendall(d)\n\
+             \x20   except OSError: pass\n\
+             \x20   for x in (a, b):\n\
+             \x20       try: x.shutdown(socket.SHUT_RDWR)\n\
+             \x20       except OSError: pass\n\
+             while True:\n\
+             \x20   c, _ = s.accept(); u = socket.create_connection(('127.0.0.1', tp))\n\
+             \x20   for a, b in ((c, u), (u, c)): threading.Thread(target=pipe, args=(a, b), daemon=True).start()\n",
+        )
+        .unwrap();
+        let tport = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let tunnel = format!("exec python3 {:?} {tport} {port}", fwd);
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{tport}").parse().unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "[[connection]]\nname = \"tun\"\nhost = \"db.internal\"\nhostaddr = \"127.0.0.1\"\nport = {tport}\nuser = \"postgres\"\n\
+                 password = \"test\"\nsslmode = \"disable\"\napplication_name = \"custom-app\"\ntunnel_command = {tunnel:?}\nconfirm = \"Sure?\"\n\
+                 [[connection]]\nname = \"dies\"\nhostaddr = \"127.0.0.1\"\nport = {tport}\nuser = \"postgres\"\ntunnel_command = \"echo boom; exit 1\"\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(list_connections().unwrap()[0].confirm.as_deref(), Some("Sure?"));
+        assert_eq!(client(&state, "tun", "postgres").await.err().unwrap(), NEEDS_CONFIRM);
+        assert!(!port_open(addr).await, "nothing starts before Connect");
+        state.confirmed.lock().unwrap().insert("tun".into());
+        let t = client(&state, "tun", "postgres").await.unwrap();
+        // host is only a name (not resolved) when hostaddr is set.
+        let sets = simple_query(&t, "SELECT current_setting('application_name')").await.unwrap();
+        assert_eq!(sets[0].rows, vec![vec![Some("custom-app".into())]]);
+        client(&state, "tun", "dbv_other").await.unwrap();
+        assert_eq!(state.tunnels.lock().await.len(), 1, "one tunnel per connection");
+        // The tunnel dies: the next connect asks for Connect again, with the tunnel's output.
+        let pid = state.tunnels.lock().await["tun"].child.id().unwrap();
+        std::process::Command::new("/bin/kill").arg("-9").arg(pid.to_string()).status().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(t.is_closed());
+        let err = client(&state, "tun", "postgres").await.err().unwrap();
+        assert!(err.starts_with(NEEDS_CONFIRM) && err.contains("tunnel closed") && err.contains("listening"), "{err}");
+        assert!(!state.confirmed.lock().unwrap().contains("tun"));
+        state.confirmed.lock().unwrap().insert("tun".into());
+        client(&state, "tun", "postgres").await.unwrap();
+        // Reconnect stops the tunnel (whole process group) and forgets the confirmation.
+        reset(&state).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!port_open(addr).await && state.confirmed.lock().unwrap().is_empty());
+        // Port already taken, and a tunnel command that exits early.
+        let _taken = std::net::TcpListener::bind(addr).unwrap();
+        state.confirmed.lock().unwrap().insert("tun".into());
+        let err = client(&state, "tun", "postgres").await.err().unwrap();
+        assert!(err.contains("already listening"), "{err}");
+        drop(_taken);
+        let err = client(&state, "dies", "postgres").await.err().unwrap();
+        assert!(err.contains("exited") && err.contains("boom"), "{err}");
     }
 }
 
@@ -1137,7 +1353,13 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(AppState::default())
-        .invoke_handler(tauri::generate_handler![list_connections, list_databases, list_tables, describe_columns, tables_info, table_relations, edit_context, run_query, reset_connections])
-        .run(context)
-        .expect("error while running tauri application");
+        .invoke_handler(tauri::generate_handler![list_connections, list_databases, list_tables, describe_columns, tables_info, table_relations, edit_context, run_query, reset_connections, confirm_connection])
+        .build(context)
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            // Tunnels run in their own process groups, so they'd outlive the app otherwise.
+            if let tauri::RunEvent::Exit = event {
+                tauri::async_runtime::block_on(reset(&app.state::<AppState>()));
+            }
+        });
 }

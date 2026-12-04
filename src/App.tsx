@@ -58,6 +58,9 @@ const makeTab = (target: Selection | null, table?: string, sql = ""): Tab => ({
   fks: null,
 });
 
+/** Backend error (prefix) for a connection with `confirm` that wasn't confirmed, or whose tunnel closed. */
+const NEEDS_CONFIRM = "Not connected: this connection starts only when you press Connect.";
+
 export default function App() {
   const [connections, setConnections] = useState<Connection[]>([]);
   // Sidebar browsing state. Connection and database change together, so switching
@@ -66,6 +69,18 @@ export default function App() {
   const [databases, setDatabases] = useState<string[]>([]);
   const [tables, setTables] = useState<Table[]>([]);
   const [sidebarError, setSidebarError] = useState("");
+  const [loadingTables, setLoadingTables] = useState(false);
+  // Connections with `confirm` that the user pressed Connect on (mirrors the backend; cleared by
+  // Reconnect, and per connection when the backend says it needs Connect again).
+  const [confirmed, setConfirmed] = useState<ReadonlySet<string>>(new Set());
+  const unconfirm = useCallback((conn: string, e: unknown) => {
+    if (String(e).startsWith(NEEDS_CONFIRM))
+      setConfirmed((s) => {
+        const next = new Set(s);
+        next.delete(conn);
+        return next;
+      });
+  }, []);
   const [tabs, setTabs] = useState<Tab[]>(() => [makeTab(null)]);
   const [activeId, setActiveId] = useState(() => tabs[0].id);
   // Latest run per tab; only that run may write results, so a slow earlier
@@ -106,38 +121,56 @@ export default function App() {
   // Drops every backend connection (queries stuck on a dead one fail right away), re-reads the
   // config and reloads the sidebar. Tabs keep their SQL and results; their next run reconnects.
   const reconnect = useCallback(() => {
+    setConfirmed(new Set());
     invoke("reset_connections")
       .catch(() => {})
       .then(loadConnections)
       .then(() => setEpoch((n) => n + 1));
   }, [loadConnections]);
 
+  const selConn = connections.find((c) => c.name === sel?.conn);
+  // A connection with `confirm` loads nothing until Connect is pressed.
+  const awaitingConnect = !!selConn?.confirm && !confirmed.has(selConn.name);
+  const connect = () => {
+    if (!selConn) return;
+    const name = selConn.name;
+    setSidebarError("");
+    invoke("confirm_connection", { connection: name }).then(() => setConfirmed((s) => new Set(s).add(name)));
+  };
+
   // The database list is server-wide, so it only depends on the connection.
-  const defaultDb = connections.find((c) => c.name === sel?.conn)?.dbname;
+  const defaultDb = selConn?.dbname;
   useEffect(() => {
-    if (!sel || !defaultDb) return;
-    let stale = false;
     setDatabases([]);
+    if (!sel || !defaultDb || awaitingConnect) return;
+    let stale = false;
     invoke<string[]>("list_databases", { connection: sel.conn, database: defaultDb })
       .then((dbs) => !stale && setDatabases(dbs))
       .catch(() => {});
     return () => {
       stale = true;
     };
-  }, [sel?.conn, defaultDb, epoch]);
+  }, [sel?.conn, defaultDb, epoch, awaitingConnect]);
 
   useEffect(() => {
-    if (!sel) return;
-    let stale = false;
     setTables([]);
+    // Keeps the error that sent us back to Connect (e.g. the tunnel's output).
+    if (!sel || awaitingConnect) return;
+    let stale = false;
     setSidebarError("");
+    setLoadingTables(true);
     invoke<Table[]>("list_tables", { connection: sel.conn, database: sel.db })
       .then((t) => !stale && setTables(t))
-      .catch((e) => !stale && setSidebarError(String(e)));
+      .catch((e) => {
+        if (stale) return;
+        setSidebarError(String(e));
+        unconfirm(sel.conn, e);
+      })
+      .finally(() => !stale && setLoadingTables(false));
     return () => {
       stale = true;
     };
-  }, [sel?.conn, sel?.db, epoch]);
+  }, [sel?.conn, sel?.db, epoch, awaitingConnect, unconfirm]);
 
   const run = useCallback(
     async (tabId: number, on: Selection | null, query: string) => {
@@ -159,6 +192,7 @@ export default function App() {
         res = await invoke<ResultSet[]>("run_query", { connection: on.conn, database: on.db, sql: query });
       } catch (e) {
         err = String(e);
+        unconfirm(on.conn, e);
       }
       if (runIds.current.get(tabId) !== id) return;
       updateTab(tabId, {
@@ -171,7 +205,7 @@ export default function App() {
         busy: false,
       });
     },
-    [updateTab],
+    [updateTab, unconfirm],
   );
 
   /** Open a new tab titled `table` on `on`, running `sql`. */
@@ -277,7 +311,10 @@ export default function App() {
             value={sel?.conn ?? ""}
             onChange={(e) => {
               const c = connections.find((c) => c.name === e.target.value);
-              if (c) setSel({ conn: c.name, db: c.dbname });
+              if (c) {
+                setSidebarError("");
+                setSel({ conn: c.name, db: c.dbname });
+              }
             }}
           >
             {connections.length === 0 && <option value="">No connections</option>}
@@ -301,6 +338,13 @@ export default function App() {
             ))}
           </select>
         )}
+        {awaitingConnect && (
+          <div className="confirm-panel">
+            <p>{selConn?.confirm}</p>
+            <button onClick={connect}>Connect</button>
+          </div>
+        )}
+        {loadingTables && !awaitingConnect && <p className="connecting">Connecting…</p>}
         {sidebarError && <pre className="error">{sidebarError}</pre>}
         {/* Keyed by selection so folders start collapsed on every connection/database change. */}
         <TableList key={sel ? `${sel.conn}\u0000${sel.db}` : ""} tables={tables} onOpen={openTable} />

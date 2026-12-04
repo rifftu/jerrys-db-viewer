@@ -46,6 +46,11 @@ prints the password. It runs when a connection opens, its output is kept in memo
 that connection's databases), and it runs again if the server rejects the cached password. It may take
 up to 2 minutes, e.g. to log in through a browser; other tabs keep working meanwhile.
 
+For databases behind a jump host, `tunnel_command` runs a tunnel (`ssh -L`, AWS SSM port forwarding,
+`kubectl port-forward`…) while the connection is in use, with `hostaddr` pointing at its local end.
+A connection with `confirm` shows that text and a **Connect** button when selected; nothing starts
+until it's pressed, and it's asked again after Reconnect or when the tunnel closes.
+
 ## Development
 
 Needs Node and Rust (`mise install` picks up Rust from `mise.toml`).
