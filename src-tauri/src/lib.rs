@@ -28,8 +28,13 @@ struct ConnectionConfig {
     /// Empty means none.
     #[serde(default)]
     password: String,
+    /// Shell command printing the password, for secrets that rotate (see `connect`).
+    /// Mutually exclusive with `password`.
+    password_command: Option<String>,
     #[serde(default)]
     sslmode: SslMode,
+    /// PEM file of extra trusted root certificates (e.g. the RDS CA bundle); `~/` is expanded.
+    sslrootcert: Option<String>,
 }
 
 impl ConnectionConfig {
@@ -70,6 +75,8 @@ struct AppState {
     /// Keyed by (connection name, database). Refreshed whenever the sidebar lists that
     /// database's tables; kept across reconnects, dropped when the app exits.
     fks: std::sync::Mutex<HashMap<(String, String), Arc<FkMap>>>,
+    /// `password_command` output, keyed by the command. In memory only.
+    passwords: std::sync::Mutex<HashMap<String, String>>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -147,16 +154,7 @@ async fn client(state: &AppState, name: &str, database: &str) -> Result<Arc<Clie
             SslMode::Prefer => tokio_postgres::config::SslMode::Prefer,
             _ => tokio_postgres::config::SslMode::Require,
         });
-    if !cfg.password.is_empty() {
-        pg.password(&cfg.password);
-    }
-    let tls = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(matches!(cfg.sslmode, SslMode::Prefer | SslMode::Require))
-        .danger_accept_invalid_hostnames(cfg.sslmode != SslMode::VerifyFull)
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let (client, connection) = pg.connect(MakeTlsConnector::new(tls)).await.map_err(|e| e.to_string())?;
+    let (client, connection) = connect(state, &cfg, pg, tls_connector(&cfg)?).await?;
     let task = tauri::async_runtime::spawn(async move {
         if let Err(e) = connection.await {
             eprintln!("connection error: {e}");
@@ -166,6 +164,115 @@ async fn client(state: &AppState, name: &str, database: &str) -> Result<Arc<Clie
     let client = Arc::new(client);
     clients.insert(key, (client.clone(), task));
     Ok(client)
+}
+
+type PgConnection =
+    tokio_postgres::Connection<tokio_postgres::Socket, postgres_native_tls::TlsStream<tokio_postgres::Socket>>;
+
+/// Connects with `password`, or with `password_command`'s output. That output is cached (shared by
+/// every database of the connection); if the server rejects a cached password (it was rotated),
+/// the command runs again and the connect is retried once.
+async fn connect(
+    state: &AppState,
+    cfg: &ConnectionConfig,
+    mut pg: tokio_postgres::Config,
+    tls: MakeTlsConnector,
+) -> Result<(Client, PgConnection), String> {
+    let Some(cmd) = &cfg.password_command else {
+        if !cfg.password.is_empty() {
+            pg.password(&cfg.password);
+        }
+        return pg.connect(tls).await.map_err(|e| e.to_string());
+    };
+    if !cfg.password.is_empty() {
+        return Err(format!("Connection {}: set password or password_command, not both.", cfg.name));
+    }
+    let cached = state.passwords.lock().unwrap().get(cmd).cloned();
+    let was_cached = cached.is_some();
+    let mut pw = match cached {
+        Some(p) => p,
+        None => run_password_command(cmd).await?,
+    };
+    pg.password(&pw);
+    let mut result = pg.connect(tls.clone()).await;
+    // Class 28 = invalid authorization (28P01 wrong password; proxies may use 28000).
+    if was_cached && result.as_ref().is_err_and(|e| e.code().is_some_and(|c| c.code().starts_with("28"))) {
+        pw = run_password_command(cmd).await?;
+        pg.password(&pw);
+        result = pg.connect(tls).await;
+    }
+    let mut passwords = state.passwords.lock().unwrap();
+    match result {
+        Ok(c) => {
+            passwords.insert(cmd.clone(), pw);
+            Ok(c)
+        }
+        Err(e) => {
+            passwords.remove(cmd);
+            Err(e.to_string())
+        }
+    }
+}
+
+/// Runs `cmd` with `sh -c` and returns stdout minus the trailing newline. Bounded, because the
+/// clients lock is held while connecting. Apps opened from Finder get a minimal PATH, so the
+/// usual Homebrew, mise-shim and ~/.local/bin locations are appended.
+async fn run_password_command(cmd: &str) -> Result<String, String> {
+    let path = std::env::var("PATH").unwrap_or_default();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(cmd)
+        .env("PATH", format!("{path}:/opt/homebrew/bin:/usr/local/bin:{home}/.local/share/mise/shims:{home}/.local/bin"))
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+        .await
+        .map_err(|_| "password_command timed out after 15s.".to_string())?
+        .map_err(|e| format!("password_command could not start: {e}"))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(format!("password_command failed ({}):\n{}", out.status, stderr.trim()));
+    }
+    let pw = String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string();
+    if pw.is_empty() {
+        return Err(format!("password_command printed nothing.\n{}", stderr.trim()));
+    }
+    Ok(pw)
+}
+
+/// libpq `sslmode` semantics, plus `sslrootcert` roots trusted on top of the system ones.
+fn tls_connector(cfg: &ConnectionConfig) -> Result<MakeTlsConnector, String> {
+    let mut builder = native_tls::TlsConnector::builder();
+    builder
+        .danger_accept_invalid_certs(matches!(cfg.sslmode, SslMode::Prefer | SslMode::Require))
+        .danger_accept_invalid_hostnames(cfg.sslmode != SslMode::VerifyFull);
+    if let Some(p) = &cfg.sslrootcert {
+        let path = match p.strip_prefix("~/") {
+            Some(rest) => PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rest),
+            None => PathBuf::from(p),
+        };
+        let pem = std::fs::read_to_string(&path).map_err(|e| format!("Could not read sslrootcert {}: {e}", path.display()))?;
+        let certs = pem_certificates(&pem);
+        if certs.is_empty() {
+            return Err(format!("No certificates in sslrootcert {}", path.display()));
+        }
+        for c in certs {
+            let cert = native_tls::Certificate::from_pem(c.as_bytes())
+                .map_err(|e| format!("Bad certificate in {}: {e}", path.display()))?;
+            builder.add_root_certificate(cert);
+        }
+    }
+    Ok(MakeTlsConnector::new(builder.build().map_err(|e| e.to_string())?))
+}
+
+/// Each PEM certificate block in a bundle; `Certificate::from_pem` reads only the first.
+fn pem_certificates(pem: &str) -> Vec<&str> {
+    const END: &str = "-----END CERTIFICATE-----";
+    pem.match_indices("-----BEGIN CERTIFICATE-----")
+        .filter_map(|(i, _)| pem[i..].find(END).map(|j| &pem[i..i + j + END.len()]))
+        .collect()
 }
 
 /// Drops every open connection; the next query on each reconnects. Aborting the connection
@@ -722,6 +829,37 @@ async fn run_query(
 mod tests {
     use super::*;
 
+    /// Amazon Root CA 1 (public, from https://www.amazontrust.com/repository/).
+    const AMAZON_ROOT_CA_1: &str = "-----BEGIN CERTIFICATE-----\nMIIDQTCCAimgAwIBAgITBmyfz5m/jAo54vB4ikPmljZbyjANBgkqhkiG9w0BAQsF\nADA5MQswCQYDVQQGEwJVUzEPMA0GA1UEChMGQW1hem9uMRkwFwYDVQQDExBBbWF6\nb24gUm9vdCBDQSAxMB4XDTE1MDUyNjAwMDAwMFoXDTM4MDExNzAwMDAwMFowOTEL\nMAkGA1UEBhMCVVMxDzANBgNVBAoTBkFtYXpvbjEZMBcGA1UEAxMQQW1hem9uIFJv\nb3QgQ0EgMTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALJ4gHHKeNXj\nca9HgFB0fW7Y14h29Jlo91ghYPl0hAEvrAIthtOgQ3pOsqTQNroBvo3bSMgHFzZM\n9O6II8c+6zf1tRn4SWiw3te5djgdYZ6k/oI2peVKVuRF4fn9tBb6dNqcmzU5L/qw\nIFAGbHrQgLKm+a/sRxmPUDgH3KKHOVj4utWp+UhnMJbulHheb4mjUcAwhmahRWa6\nVOujw5H5SNz/0egwLX0tdHA114gk957EWW67c4cX8jJGKLhD+rcdqsq08p8kDi1L\n93FcXmn/6pUCyziKrlA4b9v7LWIbxcceVOF34GfID5yHI9Y/QCB/IIDEgEw+OyQm\njgSubJrIqg0CAwEAAaNCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMC\nAYYwHQYDVR0OBBYEFIQYzIU07LwMlJQuCFmcx7IQTgoIMA0GCSqGSIb3DQEBCwUA\nA4IBAQCY8jdaQZChGsV2USggNiMOruYou6r4lK5IpDB/G/wkjUu0yKGX9rbxenDI\nU5PMCCjjmCXPI6T53iHTfIUJrU6adTrCC2qJeHZERxhlbI1Bjjt/msv0tadQ1wUs\nN+gDS63pYaACbvXy8MWy7Vu33PqUXHeeE6V/Uq2V8viTO96LXFvKWlJbYK8U90vv\no/ufQJVtMVT8QtPHRh8jrdkPSHCa2XV4cdFyQzR1bldZwgJcJmApzyMZFo6IQ6XU\n5MsI+yMRQ+hDKXJioaldXgjUkK642M4UwtBV8ob2xJNDd2ZhwLnoQdeXeGADbkpy\nrqXRfboQnoZsG4q5WTP468SQvvG5\n-----END CERTIFICATE-----";
+
+    fn cfg(extra: &str) -> ConnectionConfig {
+        toml::from_str(&format!("name = \"x\"\nuser = \"u\"\n{extra}")).unwrap()
+    }
+
+    #[test]
+    fn sslrootcert_loads_every_certificate() {
+        let bundle = format!("junk\n{AMAZON_ROOT_CA_1}\n\n{AMAZON_ROOT_CA_1}\n");
+        assert_eq!(pem_certificates(&bundle), [AMAZON_ROOT_CA_1, AMAZON_ROOT_CA_1]);
+        let path = std::env::temp_dir().join("db-viewer-test-bundle.pem");
+        std::fs::write(&path, &bundle).unwrap();
+        assert!(tls_connector(&cfg(&format!("sslmode = \"verify-full\"\nsslrootcert = {:?}", path))).is_ok());
+        std::fs::write(&path, "nothing here").unwrap();
+        let err = tls_connector(&cfg(&format!("sslrootcert = {:?}", path))).err().unwrap();
+        assert!(err.starts_with("No certificates"), "{err}");
+        let err = tls_connector(&cfg("sslrootcert = \"~/definitely/missing.pem\"")).err().unwrap();
+        assert!(err.contains("Could not read sslrootcert") && !err.contains('~'), "{err}");
+    }
+
+    #[tokio::test]
+    async fn password_command_output() {
+        assert_eq!(run_password_command("printf 'p w\\n'").await.unwrap(), "p w", "only the newline is trimmed");
+        let err = run_password_command("echo nope >&2; exit 3").await.unwrap_err();
+        assert!(err.contains("failed") && err.contains("nope"), "{err}");
+        // A failing first stage of a pipe still exits 0; its stderr explains the empty output.
+        let err = run_password_command("(echo expired >&2; false) | cat").await.unwrap_err();
+        assert!(err.contains("printed nothing") && err.contains("expired"), "{err}");
+    }
+
     /// Needs a scratch database on localhost with user `postgres`, password `test`,
     /// listening on `DB_VIEWER_TEST_PORT` (see LESSONS.md).
     #[tokio::test]
@@ -903,6 +1041,30 @@ mod tests {
         let fresh = client(&state, "t", "postgres").await.unwrap();
         assert!(!Arc::ptr_eq(&c, &fresh));
         assert_eq!(simple_query(&fresh, "SELECT 1").await.unwrap()[0].rows, vec![vec![Some("1".into())]]);
+
+        // password_command: output is used and cached; a stale (rotated) cached password is refetched.
+        let marker = std::env::temp_dir().join("db-viewer-test-pwcmd-runs");
+        let _ = std::fs::remove_file(&marker);
+        let cmd = format!("echo run >> {:?}; echo test", marker);
+        std::fs::write(
+            &path,
+            format!(
+                "[[connection]]\nname = \"pc\"\nport = {port}\nuser = \"postgres\"\nsslmode = \"disable\"\npassword_command = {cmd:?}\n\
+                 [[connection]]\nname = \"both\"\nport = {port}\nuser = \"postgres\"\npassword = \"test\"\npassword_command = \"echo test\"\n"
+            ),
+        )
+        .unwrap();
+        let runs = || std::fs::read_to_string(&marker).map(|s| s.lines().count()).unwrap_or(0);
+        client(&state, "pc", "postgres").await.unwrap();
+        client(&state, "pc", "dbv_other").await.unwrap();
+        assert_eq!(runs(), 1, "cached across databases");
+        reset(&state).await;
+        state.passwords.lock().unwrap().insert(cmd.clone(), "rotated-away".into());
+        client(&state, "pc", "postgres").await.unwrap();
+        assert_eq!(runs(), 2, "refetched once after the cached password was rejected");
+        assert_eq!(state.passwords.lock().unwrap()[&cmd], "test");
+        let err = client(&state, "both", "postgres").await.err().unwrap();
+        assert!(err.contains("not both"), "{err}");
     }
 }
 

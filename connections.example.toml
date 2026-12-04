@@ -8,8 +8,16 @@
 #   user     required
 #   dbname   default: same as user
 #   password default: none
+#   password_command
+#            instead of password: a shell command (sh -c) whose output is the password,
+#            for secrets that rotate. Run on connect and kept in memory; run again if
+#            the server rejects it. 15s timeout. Homebrew, mise shim and ~/.local/bin
+#            dirs are added to PATH; `cd <dir> && ...` works for per-project tool versions.
 #   sslmode  disable | prefer (default) | require | verify-ca | verify-full
 #            prefer/require encrypt without verifying the certificate, like libpq.
+#   sslrootcert
+#            PEM file of extra trusted root certificates, e.g. the RDS CA bundle
+#            (https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem).
 
 [[connection]]
 name = "local"
@@ -24,3 +32,12 @@ user = "readonly"
 dbname = "app"
 password = ""
 sslmode = "require"
+
+[[connection]]
+name = "aurora"
+host = "my-cluster.cluster-abc123.us-west-2.rds.amazonaws.com"
+user = "readonly"
+dbname = "app"
+sslmode = "verify-full"
+sslrootcert = "~/.postgresql/rds-global-bundle.pem"
+password_command = "aws secretsmanager get-secret-value --profile my-profile --secret-id my/db-secret --query SecretString --output text | jq -r .password"

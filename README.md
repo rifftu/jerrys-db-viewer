@@ -36,11 +36,14 @@ still runs alongside an installed release build.
 
 Connections are config-as-code in a TOML file, see [`connections.example.toml`](connections.example.toml).
 Each entry has the same fields as a `pg_service.conf` service (`host`, `port`, `user`, `dbname`,
-`password`, `sslmode`), with libpq's defaults and `sslmode` meanings.
+`password`, `sslmode`, `sslrootcert`), with libpq's defaults and `sslmode` meanings.
 
 The app reads `$DB_VIEWER_CONFIG` if set, otherwise `~/.config/jerrys-db-viewer/connections.toml`.
 
 Passwords go in the `password` field of each connection. Keep the config file outside the repo.
+For rotated secrets (e.g. AWS Secrets Manager), use `password_command` instead: a shell command that
+prints the password. It runs when a connection opens, its output is kept in memory (shared by all of
+that connection's databases), and it runs again if the server rejects the cached password.
 
 ## Development
 
