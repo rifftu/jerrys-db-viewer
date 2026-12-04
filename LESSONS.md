@@ -4,7 +4,7 @@
 - TypeScript 7 errors on side-effect CSS imports (`TS2882`) unless `vite/client` types are referenced (`src/vite-env.d.ts`).
 - `cargo add` fails on a crate whose `[lib]` points at a missing `src/lib.rs`, so write the file first.
 - Rust comes from `mise.toml`; outside a mise-activated shell use `mise exec -- cargo ...`.
-- Editing lib.rs just to try something (e.g. a throwaway test) costs a full test rebuild twice (add + revert); prefer permanent tests or running the logic outside cargo.
+- An incremental `cargo test --no-run` after touching lib.rs takes ~2.5s.
 - The backend integration test is skipped unless `DB_VIEWER_TEST_PORT` points at a scratch database, e.g.
   `docker run -d --rm --name dbviewer-test -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:17-alpine`
   then `DB_VIEWER_TEST_PORT=55432 cargo test` in `src-tauri`.
