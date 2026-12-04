@@ -43,7 +43,8 @@ The app reads `$DB_VIEWER_CONFIG` if set, otherwise `~/.config/jerrys-db-viewer/
 Passwords go in the `password` field of each connection. Keep the config file outside the repo.
 For rotated secrets (e.g. AWS Secrets Manager), use `password_command` instead: a shell command that
 prints the password. It runs when a connection opens, its output is kept in memory (shared by all of
-that connection's databases), and it runs again if the server rejects the cached password.
+that connection's databases), and it runs again if the server rejects the cached password. It may take
+up to 2 minutes, e.g. to log in through a browser; other tabs keep working meanwhile.
 
 ## Development
 

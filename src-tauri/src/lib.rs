@@ -71,12 +71,13 @@ type FkMap = HashMap<(u32, i16), FkTarget>;
 struct AppState {
     /// Keyed by (connection name, database).
     /// Each client comes with its connection task, so a reset can abort it.
-    clients: Mutex<HashMap<(String, String), (Arc<Client>, tauri::async_runtime::JoinHandle<()>)>>,
+    clients: Mutex<Clients>,
     /// Keyed by (connection name, database). Refreshed whenever the sidebar lists that
     /// database's tables; kept across reconnects, dropped when the app exits.
     fks: std::sync::Mutex<HashMap<(String, String), Arc<FkMap>>>,
-    /// `password_command` output, keyed by the command. In memory only.
-    passwords: std::sync::Mutex<HashMap<String, String>>,
+    /// `password_command` output, keyed by the command. In memory only. Held while the command
+    /// runs, so concurrent connects share one run (and at most one browser login).
+    passwords: Mutex<HashMap<String, String>>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -127,13 +128,18 @@ fn load_config() -> Result<Vec<ConnectionConfig>, String> {
     Ok(cfg.connection)
 }
 
+type Clients = HashMap<(String, String), (Arc<Client>, tauri::async_runtime::JoinHandle<()>)>;
+
+fn open_client(clients: &Clients, key: &(String, String)) -> Option<Arc<Client>> {
+    clients.get(key).map(|(c, _)| c.clone()).filter(|c| !c.is_closed())
+}
+
+/// The clients lock is held only to look up / store a client, never while connecting, so a slow
+/// connect (e.g. a password_command waiting on a browser login) doesn't block other tabs.
 async fn client(state: &AppState, name: &str, database: &str) -> Result<Arc<Client>, String> {
     let key = (name.to_string(), database.to_string());
-    let mut clients = state.clients.lock().await;
-    if let Some((c, _)) = clients.get(&key) {
-        if !c.is_closed() {
-            return Ok(c.clone());
-        }
+    if let Some(c) = open_client(&*state.clients.lock().await, &key) {
+        return Ok(c);
     }
 
     let cfg = load_config()?
@@ -146,8 +152,7 @@ async fn client(state: &AppState, name: &str, database: &str) -> Result<Arc<Clie
         .user(&cfg.user)
         .dbname(database)
         .application_name("jerrys-db-viewer")
-        // Bounded, because the clients lock is held while connecting (an unreachable host
-        // would otherwise block every other query and the reset).
+        // An unreachable host fails within seconds rather than leaving the tab waiting.
         .connect_timeout(std::time::Duration::from_secs(10))
         .ssl_mode(match cfg.sslmode {
             SslMode::Disable => tokio_postgres::config::SslMode::Disable,
@@ -155,6 +160,11 @@ async fn client(state: &AppState, name: &str, database: &str) -> Result<Arc<Clie
             _ => tokio_postgres::config::SslMode::Require,
         });
     let (client, connection) = connect(state, &cfg, pg, tls_connector(&cfg)?).await?;
+    let mut clients = state.clients.lock().await;
+    // A concurrent call may have connected first; keep that one (dropping ours closes it).
+    if let Some(c) = open_client(&clients, &key) {
+        return Ok(c);
+    }
     let task = tauri::async_runtime::spawn(async move {
         if let Err(e) = connection.await {
             eprintln!("connection error: {e}");
@@ -170,8 +180,8 @@ type PgConnection =
     tokio_postgres::Connection<tokio_postgres::Socket, postgres_native_tls::TlsStream<tokio_postgres::Socket>>;
 
 /// Connects with `password`, or with `password_command`'s output. That output is cached (shared by
-/// every database of the connection); if the server rejects a cached password (it was rotated),
-/// the command runs again and the connect is retried once.
+/// every database of the connection); if the server rejects it (it was rotated), the command runs
+/// again and the connect is retried once.
 async fn connect(
     state: &AppState,
     cfg: &ConnectionConfig,
@@ -187,50 +197,67 @@ async fn connect(
     if !cfg.password.is_empty() {
         return Err(format!("Connection {}: set password or password_command, not both.", cfg.name));
     }
-    let cached = state.passwords.lock().unwrap().get(cmd).cloned();
-    let was_cached = cached.is_some();
-    let mut pw = match cached {
-        Some(p) => p,
-        None => run_password_command(cmd).await?,
-    };
+    let pw = command_password(state, cmd, None).await?;
     pg.password(&pw);
-    let mut result = pg.connect(tls.clone()).await;
-    // Class 28 = invalid authorization (28P01 wrong password; proxies may use 28000).
-    if was_cached && result.as_ref().is_err_and(|e| e.code().is_some_and(|c| c.code().starts_with("28"))) {
-        pw = run_password_command(cmd).await?;
-        pg.password(&pw);
-        result = pg.connect(tls).await;
-    }
-    let mut passwords = state.passwords.lock().unwrap();
-    match result {
-        Ok(c) => {
-            passwords.insert(cmd.clone(), pw);
-            Ok(c)
+    match pg.connect(tls.clone()).await {
+        // Class 28 = invalid authorization (28P01 wrong password; proxies may use 28000).
+        Err(e) if e.code().is_some_and(|c| c.code().starts_with("28")) => {
+            let fresh = command_password(state, cmd, Some(&pw)).await?;
+            if fresh == pw {
+                return Err(e.to_string());
+            }
+            pg.password(&fresh);
+            pg.connect(tls).await.map_err(|e| e.to_string())
         }
-        Err(e) => {
-            passwords.remove(cmd);
-            Err(e.to_string())
-        }
+        r => r.map_err(|e| e.to_string()),
     }
 }
 
-/// Runs `cmd` with `sh -c` and returns stdout minus the trailing newline. Bounded, because the
-/// clients lock is held while connecting. Apps opened from Finder get a minimal PATH, so the
-/// usual Homebrew, mise-shim and ~/.local/bin locations are appended.
-async fn run_password_command(cmd: &str) -> Result<String, String> {
+/// Long enough to approve a browser login (e.g. `aws sso login`) started by the command.
+const PASSWORD_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The cached output of `cmd`; runs it when nothing is cached or the cache still holds `rejected`.
+async fn command_password(state: &AppState, cmd: &str, rejected: Option<&str>) -> Result<String, String> {
+    let mut passwords = state.passwords.lock().await;
+    if let Some(p) = passwords.get(cmd) {
+        if Some(p.as_str()) != rejected {
+            return Ok(p.clone());
+        }
+    }
+    passwords.remove(cmd);
+    let pw = run_password_command(cmd, PASSWORD_COMMAND_TIMEOUT).await?;
+    passwords.insert(cmd.to_string(), pw.clone());
+    Ok(pw)
+}
+
+/// Runs `cmd` with `sh -c` and returns stdout minus the trailing newline. Apps opened from Finder
+/// get a minimal PATH, so the usual Homebrew, mise-shim and ~/.local/bin locations are appended.
+/// It runs in its own process group, so a timeout kills everything it started (e.g. a login
+/// still waiting on the browser).
+async fn run_password_command(cmd: &str, timeout: std::time::Duration) -> Result<String, String> {
     let path = std::env::var("PATH").unwrap_or_default();
     let home = std::env::var("HOME").unwrap_or_default();
-    let mut command = tokio::process::Command::new("/bin/sh");
-    command
+    let child = tokio::process::Command::new("/bin/sh")
         .arg("-c")
         .arg(cmd)
         .env("PATH", format!("{path}:/opt/homebrew/bin:/usr/local/bin:{home}/.local/share/mise/shims:{home}/.local/bin"))
         .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
-        .await
-        .map_err(|_| "password_command timed out after 15s.".to_string())?
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
         .map_err(|e| format!("password_command could not start: {e}"))?;
+    let pid = child.id();
+    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(out) => out.map_err(|e| format!("password_command failed: {e}"))?,
+        Err(_) => {
+            if let Some(pid) = pid {
+                let _ = std::process::Command::new("/bin/kill").arg("-TERM").arg(format!("-{pid}")).status();
+            }
+            return Err(format!("password_command timed out after {}s.", timeout.as_secs()));
+        }
+    };
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
         return Err(format!("password_command failed ({}):\n{}", out.status, stderr.trim()));
@@ -837,6 +864,13 @@ mod tests {
     }
 
     #[test]
+    fn example_config_parses() {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../connections.example.toml")).unwrap();
+        let cfg: ConfigFile = toml::from_str(&text).unwrap();
+        assert!(cfg.connection.iter().any(|c| c.password_command.as_deref().is_some_and(|p| p.contains("aws sso login"))));
+    }
+
+    #[test]
     fn sslrootcert_loads_every_certificate() {
         let bundle = format!("junk\n{AMAZON_ROOT_CA_1}\n\n{AMAZON_ROOT_CA_1}\n");
         assert_eq!(pem_certificates(&bundle), [AMAZON_ROOT_CA_1, AMAZON_ROOT_CA_1]);
@@ -852,12 +886,22 @@ mod tests {
 
     #[tokio::test]
     async fn password_command_output() {
-        assert_eq!(run_password_command("printf 'p w\\n'").await.unwrap(), "p w", "only the newline is trimmed");
-        let err = run_password_command("echo nope >&2; exit 3").await.unwrap_err();
+        let run = |cmd: &'static str| run_password_command(cmd, std::time::Duration::from_secs(5));
+        assert_eq!(run("printf 'p w\\n'").await.unwrap(), "p w", "only the newline is trimmed");
+        let err = run("echo nope >&2; exit 3").await.unwrap_err();
         assert!(err.contains("failed") && err.contains("nope"), "{err}");
         // A failing first stage of a pipe still exits 0; its stderr explains the empty output.
-        let err = run_password_command("(echo expired >&2; false) | cat").await.unwrap_err();
+        let err = run("(echo expired >&2; false) | cat").await.unwrap_err();
         assert!(err.contains("printed nothing") && err.contains("expired"), "{err}");
+
+        // A timeout kills the whole process group, not just the shell.
+        let marker = std::env::temp_dir().join("db-viewer-test-pwcmd-orphan");
+        let _ = std::fs::remove_file(&marker);
+        let cmd = format!("(sleep 1; touch {:?}) & wait", marker);
+        let err = run_password_command(&cmd, std::time::Duration::from_millis(300)).await.unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        assert!(!marker.exists(), "background child outlived the timeout");
     }
 
     /// Needs a scratch database on localhost with user `postgres`, password `test`,
@@ -1059,10 +1103,16 @@ mod tests {
         client(&state, "pc", "dbv_other").await.unwrap();
         assert_eq!(runs(), 1, "cached across databases");
         reset(&state).await;
-        state.passwords.lock().unwrap().insert(cmd.clone(), "rotated-away".into());
+        state.passwords.lock().await.insert(cmd.clone(), "rotated-away".into());
         client(&state, "pc", "postgres").await.unwrap();
         assert_eq!(runs(), 2, "refetched once after the cached password was rejected");
-        assert_eq!(state.passwords.lock().unwrap()[&cmd], "test");
+        assert_eq!(state.passwords.lock().await[&cmd], "test");
+        // Concurrent first connects share one command run and end up with one client.
+        reset(&state).await;
+        state.passwords.lock().await.clear();
+        let (a, b) = tokio::join!(client(&state, "pc", "postgres"), client(&state, "pc", "postgres"));
+        assert!(Arc::ptr_eq(&a.unwrap(), &b.unwrap()));
+        assert_eq!(runs(), 3);
         let err = client(&state, "both", "postgres").await.err().unwrap();
         assert!(err.contains("not both"), "{err}");
     }

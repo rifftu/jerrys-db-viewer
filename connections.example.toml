@@ -11,8 +11,9 @@
 #   password_command
 #            instead of password: a shell command (sh -c) whose output is the password,
 #            for secrets that rotate. Run on connect and kept in memory; run again if
-#            the server rejects it. 15s timeout. Homebrew, mise shim and ~/.local/bin
-#            dirs are added to PATH; `cd <dir> && ...` works for per-project tool versions.
+#            the server rejects it. 2 min timeout, so the command may start a browser
+#            login (see the last example). Homebrew, mise shim and ~/.local/bin dirs are
+#            added to PATH; `cd <dir> && ...` works for per-project tool versions.
 #   sslmode  disable | prefer (default) | require | verify-ca | verify-full
 #            prefer/require encrypt without verifying the certificate, like libpq.
 #   sslrootcert
@@ -40,4 +41,15 @@ user = "readonly"
 dbname = "app"
 sslmode = "verify-full"
 sslrootcert = "~/.postgresql/rds-global-bundle.pem"
-password_command = "aws secretsmanager get-secret-value --profile my-profile --secret-id my/db-secret --query SecretString --output text | jq -r .password"
+# Multi-line: fetch the secret; if the AWS SSO session expired, log in (opens a browser) and retry.
+# Login output must go to stderr: stdout is the password.
+password_command = '''
+export AWS_PROFILE=my-profile
+get() { aws secretsmanager get-secret-value --secret-id my/db-secret --query SecretString --output text; }
+err=$(mktemp); trap 'rm -f "$err"' EXIT
+if ! s=$(get 2>"$err"); then
+  grep -qi sso "$err" || { cat "$err" >&2; exit 1; }
+  aws sso login >&2 && s=$(get) || exit 1
+fi
+printf '%s\n' "$s" | jq -er .password
+'''
