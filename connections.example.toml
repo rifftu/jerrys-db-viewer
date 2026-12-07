@@ -17,8 +17,11 @@
 #   sslmode  disable | prefer (default) | require | verify-ca | verify-full
 #            prefer/require encrypt without verifying the certificate, like libpq.
 #   sslrootcert
-#            PEM file of extra trusted root certificates, e.g. the RDS CA bundle
+#            PEM file of the root certificates to trust instead of the system ones (like
+#            libpq), e.g. the RDS CA bundle
 #            (https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem).
+#            With verify-ca/verify-full these are checked by rustls, which (like OpenSSL)
+#            accepts certificates without an extended key usage, as RDS issues them.
 #   hostaddr IP to connect to instead of resolving host (like libpq); host stays the name
 #            the certificate is checked against. Use it with tunnel_command.
 #   application_name

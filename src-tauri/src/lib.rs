@@ -190,40 +190,51 @@ async fn client(state: &AppState, name: &str, database: &str) -> Result<Arc<Clie
     if let Some(ip) = cfg.hostaddr {
         pg.hostaddr(ip);
     }
-    let (client, connection) = connect(state, &cfg, pg, tls_connector(&cfg)?).await?;
+    let (client, task) = match tls_for(&cfg)? {
+        Tls::Native(tls) => spawn_connection(connect(state, &cfg, pg, tls).await?),
+        Tls::Rustls(tls) => spawn_connection(connect(state, &cfg, pg, tls).await?),
+    };
     let mut clients = state.clients.lock().await;
-    // A concurrent call may have connected first; keep that one (dropping ours closes it).
+    // A concurrent call may have connected first; keep that one and close ours.
     if let Some(c) = open_client(&clients, &key) {
+        task.abort();
         return Ok(c);
     }
-    let task = tauri::async_runtime::spawn(async move {
-        if let Err(e) = connection.await {
-            eprintln!("connection error: {e}");
-        }
-    });
 
     let client = Arc::new(client);
     clients.insert(key, (client.clone(), task));
     Ok(client)
 }
 
-type PgConnection =
-    tokio_postgres::Connection<tokio_postgres::Socket, postgres_native_tls::TlsStream<tokio_postgres::Socket>>;
+type Connected<S> = (Client, tokio_postgres::Connection<tokio_postgres::Socket, S>);
+
+fn spawn_connection<S>((client, connection): Connected<S>) -> (Client, tauri::async_runtime::JoinHandle<()>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let task = tauri::async_runtime::spawn(async move {
+        if let Err(e) = connection.await {
+            eprintln!("connection error: {e}");
+        }
+    });
+    (client, task)
+}
 
 /// Connects with `password`, or with `password_command`'s output. That output is cached (shared by
 /// every database of the connection); if the server rejects it (it was rotated), the command runs
 /// again and the connect is retried once.
-async fn connect(
-    state: &AppState,
-    cfg: &ConnectionConfig,
-    mut pg: tokio_postgres::Config,
-    tls: MakeTlsConnector,
-) -> Result<(Client, PgConnection), String> {
+async fn connect<T>(state: &AppState, cfg: &ConnectionConfig, mut pg: tokio_postgres::Config, tls: T) -> Result<Connected<T::Stream>, String>
+where
+    T: tokio_postgres::tls::MakeTlsConnect<tokio_postgres::Socket> + Clone + Send + Sync,
+    T::Stream: Send,
+    T::TlsConnect: Send,
+    <T::TlsConnect as tokio_postgres::tls::TlsConnect<tokio_postgres::Socket>>::Future: Send,
+{
     let Some(cmd) = &cfg.password_command else {
         if !cfg.password.is_empty() {
             pg.password(&cfg.password);
         }
-        return pg.connect(tls).await.map_err(|e| e.to_string());
+        return pg.connect(tls).await.map_err(|e| error_chain(&e));
     };
     if !cfg.password.is_empty() {
         return Err(format!("Connection {}: set password or password_command, not both.", cfg.name));
@@ -235,12 +246,12 @@ async fn connect(
         Err(e) if e.code().is_some_and(|c| c.code().starts_with("28")) => {
             let fresh = command_password(state, cmd, Some(&pw)).await?;
             if fresh == pw {
-                return Err(e.to_string());
+                return Err(error_chain(&e));
             }
             pg.password(&fresh);
-            pg.connect(tls).await.map_err(|e| e.to_string())
+            pg.connect(tls).await.map_err(|e| error_chain(&e))
         }
-        r => r.map_err(|e| e.to_string()),
+        r => r.map_err(|e| error_chain(&e)),
     }
 }
 
@@ -410,37 +421,139 @@ async fn run_password_command(cmd: &str, timeout: std::time::Duration) -> Result
     Ok(pw)
 }
 
-/// libpq `sslmode` semantics, plus `sslrootcert` roots trusted on top of the system ones.
-fn tls_connector(cfg: &ConnectionConfig) -> Result<MakeTlsConnector, String> {
-    let mut builder = native_tls::TlsConnector::builder();
-    builder
-        .danger_accept_invalid_certs(matches!(cfg.sslmode, SslMode::Prefer | SslMode::Require))
-        .danger_accept_invalid_hostnames(cfg.sslmode != SslMode::VerifyFull);
-    if let Some(p) = &cfg.sslrootcert {
-        let path = match p.strip_prefix("~/") {
-            Some(rest) => PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rest),
-            None => PathBuf::from(p),
-        };
-        let pem = std::fs::read_to_string(&path).map_err(|e| format!("Could not read sslrootcert {}: {e}", path.display()))?;
-        let certs = pem_certificates(&pem);
-        if certs.is_empty() {
-            return Err(format!("No certificates in sslrootcert {}", path.display()));
-        }
-        for c in certs {
-            let cert = native_tls::Certificate::from_pem(c.as_bytes())
-                .map_err(|e| format!("Bad certificate in {}: {e}", path.display()))?;
-            builder.add_root_certificate(cert);
-        }
-    }
-    Ok(MakeTlsConnector::new(builder.build().map_err(|e| e.to_string())?))
+/// The TLS backend for a connection. macOS's verifier (native-tls) requires the serverAuth EKU on
+/// every server certificate, even under a custom root, and RDS cluster/instance certificates have
+/// no EKU. So connections that verify against `sslrootcert` use rustls/webpki (missing EKU = any
+/// usage, like OpenSSL/libpq), trusting only that file's roots, as libpq does.
+enum Tls {
+    Native(MakeTlsConnector),
+    Rustls(tokio_postgres_rustls::MakeRustlsConnect),
 }
 
-/// Each PEM certificate block in a bundle; `Certificate::from_pem` reads only the first.
-fn pem_certificates(pem: &str) -> Vec<&str> {
-    const END: &str = "-----END CERTIFICATE-----";
-    pem.match_indices("-----BEGIN CERTIFICATE-----")
-        .filter_map(|(i, _)| pem[i..].find(END).map(|j| &pem[i..i + j + END.len()]))
-        .collect()
+fn tls_for(cfg: &ConnectionConfig) -> Result<Tls, String> {
+    match (&cfg.sslrootcert, cfg.sslmode) {
+        (Some(path), SslMode::VerifyCa | SslMode::VerifyFull) => {
+            let verifier = rustls_verifier(read_roots(path)?, cfg.sslmode == SslMode::VerifyFull)?;
+            let config = rustls::ClientConfig::builder_with_provider(ring_provider())
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth();
+            Ok(Tls::Rustls(tokio_postgres_rustls::MakeRustlsConnect::new(config)))
+        }
+        _ => Ok(Tls::Native(native_tls_connector(cfg)?)),
+    }
+}
+
+/// libpq `sslmode` semantics with the system roots.
+fn native_tls_connector(cfg: &ConnectionConfig) -> Result<MakeTlsConnector, String> {
+    let tls = native_tls::TlsConnector::builder()
+        .danger_accept_invalid_certs(matches!(cfg.sslmode, SslMode::Prefer | SslMode::Require))
+        .danger_accept_invalid_hostnames(cfg.sslmode != SslMode::VerifyFull)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(MakeTlsConnector::new(tls))
+}
+
+/// ring rather than aws-lc-rs (rustls' default): pure Rust plus a little C, no cmake. Deprecated
+/// only for lacking post-quantum key exchange, which Postgres connections don't need.
+#[allow(deprecated)]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Every certificate in a PEM bundle; `~/` is expanded.
+fn read_roots(p: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, String> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    let path = match p.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rest),
+        None => PathBuf::from(p),
+    };
+    let pem = std::fs::read(&path).map_err(|e| format!("Could not read sslrootcert {}: {e}", path.display()))?;
+    let certs = CertificateDer::pem_slice_iter(&pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Bad certificate in sslrootcert {}: {e}", path.display()))?;
+    if certs.is_empty() {
+        return Err(format!("No certificates in sslrootcert {}", path.display()));
+    }
+    Ok(certs)
+}
+
+/// verify-full: chain to `roots` and hostname. verify-ca: chain only.
+fn rustls_verifier(
+    roots: Vec<rustls::pki_types::CertificateDer<'static>>,
+    check_hostname: bool,
+) -> Result<Arc<dyn rustls::client::danger::ServerCertVerifier>, String> {
+    let mut store = rustls::RootCertStore::empty();
+    for c in roots {
+        store.add(c).map_err(|e| format!("Bad certificate in sslrootcert: {e}"))?;
+    }
+    let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(store),
+        ring_provider(),
+    )
+    .build()
+    .map_err(|e| e.to_string())?;
+    Ok(if check_hostname { webpki } else { Arc::new(IgnoreHostname(webpki)) })
+}
+
+/// webpki verification that accepts a certificate for another name (libpq's verify-ca). The
+/// name is checked after the chain, so a name error means the chain was fine.
+#[derive(Debug)]
+struct IgnoreHostname(Arc<rustls::client::WebPkiServerVerifier>);
+
+impl rustls::client::danger::ServerCertVerifier for IgnoreHostname {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        use rustls::CertificateError::{NotValidForName, NotValidForNameContext};
+        match self.0.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now) {
+            Err(rustls::Error::InvalidCertificate(NotValidForName | NotValidForNameContext { .. })) => {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+            r => r,
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+
+/// tokio-postgres errors keep the cause (e.g. why a TLS handshake failed) in `source()`.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut s = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        s.push_str(": ");
+        s.push_str(&c.to_string());
+        cause = c.source();
+    }
+    s
 }
 
 /// Drops every open connection; the next query on each reconnects. Aborting the connection
@@ -1020,15 +1133,46 @@ mod tests {
     #[test]
     fn sslrootcert_loads_every_certificate() {
         let bundle = format!("junk\n{AMAZON_ROOT_CA_1}\n\n{AMAZON_ROOT_CA_1}\n");
-        assert_eq!(pem_certificates(&bundle), [AMAZON_ROOT_CA_1, AMAZON_ROOT_CA_1]);
         let path = std::env::temp_dir().join("db-viewer-test-bundle.pem");
         std::fs::write(&path, &bundle).unwrap();
-        assert!(tls_connector(&cfg(&format!("sslmode = \"verify-full\"\nsslrootcert = {:?}", path))).is_ok());
+        assert_eq!(read_roots(path.to_str().unwrap()).unwrap().len(), 2);
+        let with = |mode: &str| cfg(&format!("sslmode = \"{mode}\"\nsslrootcert = {:?}", path));
+        assert!(matches!(tls_for(&with("verify-full")), Ok(Tls::Rustls(_))));
+        assert!(matches!(tls_for(&with("verify-ca")), Ok(Tls::Rustls(_))));
+        assert!(matches!(tls_for(&with("require")), Ok(Tls::Native(_))), "nothing to verify");
+        assert!(matches!(tls_for(&cfg("sslmode = \"verify-full\"")), Ok(Tls::Native(_))), "system roots");
         std::fs::write(&path, "nothing here").unwrap();
-        let err = tls_connector(&cfg(&format!("sslrootcert = {:?}", path))).err().unwrap();
+        let err = read_roots(path.to_str().unwrap()).err().unwrap();
         assert!(err.starts_with("No certificates"), "{err}");
-        let err = tls_connector(&cfg("sslrootcert = \"~/definitely/missing.pem\"")).err().unwrap();
+        let err = read_roots("~/definitely/missing.pem").err().unwrap();
         assert!(err.contains("Could not read sslrootcert") && !err.contains('~'), "{err}");
+    }
+
+    /// RDS cluster certificates have no extended key usage, which macOS's verifier rejects.
+    #[test]
+    fn rustls_verifier_accepts_certificates_without_eku() {
+        use rustls::pki_types::{ServerName, UnixTime};
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_params = rcgen::CertificateParams::new(vec!["db.example.com".to_string()]).unwrap();
+        assert!(leaf_params.extended_key_usages.is_empty());
+        let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+        let other_ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap().self_signed(&rcgen::KeyPair::generate().unwrap()).unwrap();
+
+        let verify = |roots: &rcgen::Certificate, full: bool, name: &'static str| {
+            rustls_verifier(vec![roots.der().clone()], full)
+                .unwrap()
+                .verify_server_cert(leaf.der(), &[], &ServerName::try_from(name).unwrap(), &[], UnixTime::now())
+                .map(|_| ())
+        };
+        assert!(verify(&ca, true, "db.example.com").is_ok(), "verify-full, no EKU");
+        assert!(verify(&ca, true, "other.example.com").is_err(), "verify-full checks the name");
+        assert!(verify(&ca, false, "other.example.com").is_ok(), "verify-ca ignores the name");
+        assert!(verify(&other_ca, false, "db.example.com").is_err(), "verify-ca still checks the chain");
     }
 
     #[tokio::test]
