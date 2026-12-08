@@ -51,6 +51,9 @@ For databases behind a jump host, `tunnel_command` runs a tunnel (`ssh -L`, AWS 
 A connection with `confirm` shows that text and a **Connect** button when selected; nothing starts
 until it's pressed, and it's asked again after Reconnect or when the tunnel closes.
 
+While a connection opens, the sidebar shows what its commands print: everything from `tunnel_command`,
+and only stderr from `password_command` (its stdout is the password). It clears once the tables load.
+
 ## Development
 
 Needs Node and Rust (`mise install` picks up Rust from `mise.toml`).

@@ -7,7 +7,7 @@ use std::{
 
 use postgres_native_tls::MakeTlsConnector;
 use serde::{Deserialize, Serialize};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
@@ -97,6 +97,8 @@ struct AppState {
     /// Running `tunnel_command`s by connection name. Held while one starts, so concurrent connects
     /// share it.
     tunnels: Mutex<HashMap<String, Tunnel>>,
+    /// Set at startup; used to stream command output to the UI. Unset in tests.
+    app: std::sync::OnceLock<tauri::AppHandle>,
     /// `password_command` output, keyed by the command. In memory only. Held while the command
     /// runs, so concurrent connects share one run (and at most one browser login).
     passwords: Mutex<HashMap<String, String>>,
@@ -239,12 +241,13 @@ where
     if !cfg.password.is_empty() {
         return Err(format!("Connection {}: set password or password_command, not both.", cfg.name));
     }
-    let pw = command_password(state, cmd, None).await?;
+    let sink = output_sink(state, &cfg.name);
+    let pw = command_password(state, cmd, None, &sink).await?;
     pg.password(&pw);
     match pg.connect(tls.clone()).await {
         // Class 28 = invalid authorization (28P01 wrong password; proxies may use 28000).
         Err(e) if e.code().is_some_and(|c| c.code().starts_with("28")) => {
-            let fresh = command_password(state, cmd, Some(&pw)).await?;
+            let fresh = command_password(state, cmd, Some(&pw), &sink).await?;
             if fresh == pw {
                 return Err(error_chain(&e));
             }
@@ -259,7 +262,7 @@ where
 const PASSWORD_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The cached output of `cmd`; runs it when nothing is cached or the cache still holds `rejected`.
-async fn command_password(state: &AppState, cmd: &str, rejected: Option<&str>) -> Result<String, String> {
+async fn command_password(state: &AppState, cmd: &str, rejected: Option<&str>, sink: &OutputSink) -> Result<String, String> {
     let mut passwords = state.passwords.lock().await;
     if let Some(p) = passwords.get(cmd) {
         if Some(p.as_str()) != rejected {
@@ -267,7 +270,7 @@ async fn command_password(state: &AppState, cmd: &str, rejected: Option<&str>) -
         }
     }
     passwords.remove(cmd);
-    let pw = run_password_command(cmd, PASSWORD_COMMAND_TIMEOUT).await?;
+    let pw = run_password_command(cmd, PASSWORD_COMMAND_TIMEOUT, sink).await?;
     passwords.insert(cmd.to_string(), pw.clone());
     Ok(pw)
 }
@@ -292,6 +295,27 @@ fn shell(cmd: &str) -> tokio::process::Command {
 /// SIGTERM to a process group, so shells can run their cleanup traps.
 fn terminate_group(pgid: u32) {
     let _ = std::process::Command::new("/bin/kill").arg("-TERM").arg(format!("-{pgid}")).status();
+}
+
+/// Receives each line a connection's commands print while connecting (tunnel stdout+stderr,
+/// password_command stderr only: its stdout is the password).
+type OutputSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Serialize, Clone)]
+struct ConnectOutput {
+    connection: String,
+    line: String,
+}
+
+/// Sends a connection's command output to the UI as `connect-output` events.
+fn output_sink(state: &AppState, connection: &str) -> OutputSink {
+    let app = state.app.get().cloned();
+    let connection = connection.to_string();
+    Arc::new(move |line: &str| {
+        if let Some(app) = &app {
+            let _ = app.emit("connect-output", ConnectOutput { connection: connection.clone(), line: line.to_string() });
+        }
+    })
 }
 
 /// Error text for a connection with `confirm` that the user hasn't pressed Connect on. The UI
@@ -337,12 +361,14 @@ async fn ensure_tunnel(state: &AppState, cfg: &ConnectionConfig) -> Result<(), S
     }
     let mut child = shell(cmd).spawn().map_err(|e| format!("tunnel_command could not start: {e}"))?;
     let output = Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = output_sink(state, &cfg.name);
     for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Send + Unpin>), child.stderr.take().map(|p| Box::new(p) as _)].into_iter().flatten() {
-        let output = output.clone();
+        let (output, sink) = (output.clone(), sink.clone());
         tauri::async_runtime::spawn(async move {
             use tokio::io::AsyncBufReadExt;
             let mut lines = tokio::io::BufReader::new(pipe).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                sink(&line);
                 let mut o = output.lock().unwrap();
                 o.push_str(&line);
                 o.push('\n');
@@ -395,14 +421,36 @@ fn confirm_connection(state: tauri::State<'_, AppState>, connection: String) {
 
 /// Runs `cmd` with `sh -c` (see `shell`) and returns stdout minus the trailing newline. A timeout
 /// kills everything it started (e.g. a login still waiting on the browser).
-async fn run_password_command(cmd: &str, timeout: std::time::Duration) -> Result<String, String> {
-    let child = shell(cmd)
+async fn run_password_command(cmd: &str, timeout: std::time::Duration, sink: &OutputSink) -> Result<String, String> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    let mut child = shell(cmd)
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("password_command could not start: {e}"))?;
     let pid = child.id();
-    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(out) => out.map_err(|e| format!("password_command failed: {e}"))?,
+    let (mut stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let run = async {
+        let read_stdout = async {
+            let mut b = Vec::new();
+            let _ = stdout.read_to_end(&mut b).await;
+            b
+        };
+        // stderr goes to the UI line by line (logins, progress); stdout is the password and never does.
+        let read_stderr = async {
+            let mut all = String::new();
+            let mut lines = tokio::io::BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                sink(&line);
+                all.push_str(&line);
+                all.push('\n');
+            }
+            all
+        };
+        let (out, err) = tokio::join!(read_stdout, read_stderr);
+        (out, err, child.wait().await)
+    };
+    let (stdout, stderr, status) = match tokio::time::timeout(timeout, run).await {
+        Ok(r) => r,
         Err(_) => {
             if let Some(pid) = pid {
                 terminate_group(pid);
@@ -410,11 +458,11 @@ async fn run_password_command(cmd: &str, timeout: std::time::Duration) -> Result
             return Err(format!("password_command timed out after {}s.", timeout.as_secs()));
         }
     };
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() {
-        return Err(format!("password_command failed ({}):\n{}", out.status, stderr.trim()));
+    let status = status.map_err(|e| format!("password_command failed: {e}"))?;
+    if !status.success() {
+        return Err(format!("password_command failed ({status}):\n{}", stderr.trim()));
     }
-    let pw = String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string();
+    let pw = String::from_utf8_lossy(&stdout).trim_end_matches(['\r', '\n']).to_string();
     if pw.is_empty() {
         return Err(format!("password_command printed nothing.\n{}", stderr.trim()));
     }
@@ -1177,7 +1225,15 @@ mod tests {
 
     #[tokio::test]
     async fn password_command_output() {
-        let run = |cmd: &'static str| run_password_command(cmd, std::time::Duration::from_secs(5));
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink: OutputSink = {
+            let lines = lines.clone();
+            Arc::new(move |l: &str| lines.lock().unwrap().push(l.to_string()))
+        };
+        let run = |cmd: &'static str| run_password_command(cmd, std::time::Duration::from_secs(5), &sink);
+        // stderr is streamed to the UI; stdout (the password) never is.
+        assert_eq!(run("echo 'Opening browser…' >&2; echo secret; echo done >&2").await.unwrap(), "secret");
+        assert_eq!(*lines.lock().unwrap(), ["Opening browser…", "done"]);
         assert_eq!(run("printf 'p w\\n'").await.unwrap(), "p w", "only the newline is trimmed");
         let err = run("echo nope >&2; exit 3").await.unwrap_err();
         assert!(err.contains("failed") && err.contains("nope"), "{err}");
@@ -1189,7 +1245,7 @@ mod tests {
         let marker = std::env::temp_dir().join("db-viewer-test-pwcmd-orphan");
         let _ = std::fs::remove_file(&marker);
         let cmd = format!("(sleep 1; touch {:?}) & wait", marker);
-        let err = run_password_command(&cmd, std::time::Duration::from_millis(300)).await.unwrap_err();
+        let err = run_password_command(&cmd, std::time::Duration::from_millis(300), &sink).await.unwrap_err();
         assert!(err.contains("timed out"), "{err}");
         tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
         assert!(!marker.exists(), "background child outlived the timeout");
@@ -1497,6 +1553,10 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(AppState::default())
+        .setup(|app| {
+            let _ = app.state::<AppState>().app.set(app.handle().clone());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![list_connections, list_databases, list_tables, describe_columns, tables_info, table_relations, edit_context, run_query, reset_connections, confirm_connection])
         .build(context)
         .expect("error while running tauri application")

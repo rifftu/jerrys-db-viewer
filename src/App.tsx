@@ -4,6 +4,7 @@ import { Menu } from "@tauri-apps/api/menu";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { cellText, detailsJson, shouldCopyCell } from "./cellCopy";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { tabLabels } from "./tabLabels";
 import { ResultTable } from "./ResultTable";
 import { CellDialog, type CellDialogHandle } from "./CellDialog";
@@ -70,6 +71,24 @@ export default function App() {
   const [tables, setTables] = useState<Table[]>([]);
   const [sidebarError, setSidebarError] = useState("");
   const [loadingTables, setLoadingTables] = useState(false);
+  // Lines the selected connection's tunnel_command / password_command print while it connects
+  // (streamed by the backend); cleared when its tables load.
+  const [connectOutput, setConnectOutput] = useState<string[]>([]);
+  const selConnRef = useRef<string | undefined>(undefined);
+  selConnRef.current = sel?.conn;
+  useEffect(() => {
+    const unlisten = listen<{ connection: string; line: string }>("connect-output", (e) => {
+      if (e.payload.connection === selConnRef.current) setConnectOutput((o) => [...o.slice(-499), e.payload.line]);
+    });
+    return () => {
+      unlisten.then((f) => f());
+    };
+  }, []);
+  const connectOutputRef = useRef<HTMLPreElement>(null);
+  useEffect(() => {
+    const el = connectOutputRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [connectOutput]);
   // Connections with `confirm` that the user pressed Connect on (mirrors the backend; cleared by
   // Reconnect, and per connection when the backend says it needs Connect again).
   const [confirmed, setConfirmed] = useState<ReadonlySet<string>>(new Set());
@@ -158,9 +177,14 @@ export default function App() {
     if (!sel || awaitingConnect) return;
     let stale = false;
     setSidebarError("");
+    setConnectOutput([]);
     setLoadingTables(true);
     invoke<Table[]>("list_tables", { connection: sel.conn, database: sel.db })
-      .then((t) => !stale && setTables(t))
+      .then((t) => {
+        if (stale) return;
+        setConnectOutput([]);
+        setTables(t);
+      })
       .catch((e) => {
         if (stale) return;
         setSidebarError(String(e));
@@ -345,6 +369,12 @@ export default function App() {
           </div>
         )}
         {loadingTables && !awaitingConnect && <p className="connecting">Connecting…</p>}
+        {/* Stays after a failure, next to the error. */}
+        {connectOutput.length > 0 && !awaitingConnect && (
+          <pre className="connect-output" ref={connectOutputRef}>
+            {connectOutput.join("\n")}
+          </pre>
+        )}
         {sidebarError && <pre className="error">{sidebarError}</pre>}
         {/* Keyed by selection so folders start collapsed on every connection/database change. */}
         <TableList key={sel ? `${sel.conn}\u0000${sel.db}` : ""} tables={tables} onOpen={openTable} />
